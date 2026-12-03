@@ -35,6 +35,24 @@ func (f fakePinger) Reachable(host string, port int) (bool, error) {
 	return f.reachable[key], nil
 }
 
+func postActionAPI(cfg *config.Config, wake waker, path, body, contentType string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	rec := httptest.NewRecorder()
+	newServer(cfg, nil, wake).routes().ServeHTTP(rec, req)
+	return rec
+}
+
+func decodeAction(t *testing.T, rec *httptest.ResponseRecorder) actionResponse {
+	t.Helper()
+	require.Equal(t, jsonContentType, rec.Header().Get("Content-Type"))
+	var resp actionResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	return resp
+}
+
 func TestHandleIndexRendersMachines(t *testing.T) {
 	cfg := &config.Config{
 		Machines: []config.Machine{{Name: "alpha", Mac: "01:02:03:04:05:06"}},
@@ -44,7 +62,14 @@ func TestHandleIndexRendersMachines(t *testing.T) {
 	newServer(cfg, nil, nil).routes().ServeHTTP(rec, req)
 
 	require.Equal(t, http.StatusOK, rec.Code)
-	assert.Contains(t, rec.Body.String(), "alpha")
+	body := rec.Body.String()
+	assert.Contains(t, body, "alpha")
+	// The forms stay in the page, and the script calls the JSON API.
+	assert.Contains(t, body, `action="/wake"`)
+	assert.Contains(t, body, `action="/sleep"`)
+	assert.Contains(t, body, "/api/wake")
+	assert.Contains(t, body, "/api/sleep")
+	assert.Contains(t, body, `id="action-result"`)
 }
 
 func TestHandleWakeSuccess(t *testing.T) {
@@ -126,6 +151,180 @@ func TestHandleWakeNonASCIIName(t *testing.T) {
 	got, err := url.QueryUnescape(flash.Value)
 	require.NoError(t, err)
 	assert.Contains(t, got, machineName)
+}
+
+func TestHandleAPIWake(t *testing.T) {
+	const macStr = "01:02:03:04:05:06"
+	const jsonType = "application/json; charset=utf-8"
+
+	base := func(name, mac string) *config.Config {
+		return &config.Config{
+			Broadcast: config.Broadcast{Address: "255.255.255.255", Port: 9},
+			Machines:  []config.Machine{{Name: name, Mac: mac}},
+		}
+	}
+
+	t.Run("valid request", func(t *testing.T) {
+		cfg := &config.Config{
+			Broadcast: config.Broadcast{Address: "255.255.255.255", Port: 9},
+			Machines: []config.Machine{{
+				Name:      "alpha",
+				Mac:       macStr,
+				Broadcast: &config.Broadcast{Address: "192.168.1.255"},
+			}},
+		}
+		var (
+			gotMac  net.HardwareAddr
+			gotAddr string
+		)
+		wake := func(mac net.HardwareAddr, addr string) error {
+			gotMac = mac
+			gotAddr = addr
+			return nil
+		}
+		rec := postActionAPI(cfg, wake, "/api/wake", `{"name":"alpha"}`, jsonType)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Empty(t, rec.Header().Get("Location"))
+		resp := decodeAction(t, rec)
+		assert.True(t, resp.OK)
+		assert.Contains(t, resp.Message, "Wake-up signal sent to alpha")
+		assert.Empty(t, resp.Error)
+
+		want, err := net.ParseMAC(macStr)
+		require.NoError(t, err)
+		assert.Equal(t, want, gotMac)
+		assert.Equal(t, "192.168.1.255:9", gotAddr)
+	})
+
+	t.Run("invalid json", func(t *testing.T) {
+		called := false
+		wake := func(mac net.HardwareAddr, addr string) error {
+			called = true
+			return nil
+		}
+		rec := postActionAPI(base("alpha", macStr), wake, "/api/wake", `{`, jsonType)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		resp := decodeAction(t, rec)
+		assert.False(t, resp.OK)
+		assert.Equal(t, "Invalid JSON", resp.Error)
+		assert.False(t, called)
+	})
+
+	t.Run("invalid mac", func(t *testing.T) {
+		called := false
+		wake := func(mac net.HardwareAddr, addr string) error {
+			called = true
+			return nil
+		}
+		rec := postActionAPI(base("alpha", "not-a-mac"), wake, "/api/wake", `{"name":"alpha"}`, jsonType)
+		require.Equal(t, http.StatusInternalServerError, rec.Code)
+		resp := decodeAction(t, rec)
+		assert.False(t, resp.OK)
+		assert.Contains(t, resp.Error, "MAC")
+		assert.False(t, called, "wake must not be called when the configured MAC is invalid")
+	})
+
+	t.Run("send failure", func(t *testing.T) {
+		wake := func(mac net.HardwareAddr, addr string) error {
+			return assert.AnError
+		}
+		rec := postActionAPI(base("alpha", macStr), wake, "/api/wake", `{"name":"alpha"}`, jsonType)
+		require.Equal(t, http.StatusInternalServerError, rec.Code)
+		resp := decodeAction(t, rec)
+		assert.False(t, resp.OK)
+		assert.Contains(t, resp.Error, assert.AnError.Error())
+		assert.Empty(t, resp.Message)
+	})
+
+	t.Run("unknown machine", func(t *testing.T) {
+		called := false
+		wake := func(mac net.HardwareAddr, addr string) error {
+			called = true
+			return nil
+		}
+		rec := postActionAPI(base("alpha", macStr), wake, "/api/wake", `{"name":"ghost"}`, jsonType)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		resp := decodeAction(t, rec)
+		assert.False(t, resp.OK)
+		assert.Contains(t, resp.Error, "ghost")
+		assert.False(t, called)
+	})
+
+	t.Run("missing name", func(t *testing.T) {
+		called := false
+		wake := func(mac net.HardwareAddr, addr string) error {
+			called = true
+			return nil
+		}
+		rec := postActionAPI(base("alpha", macStr), wake, "/api/wake", `{}`, jsonType)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		resp := decodeAction(t, rec)
+		assert.False(t, resp.OK)
+		assert.Equal(t, "Machine name is required", resp.Error)
+		assert.False(t, called)
+	})
+
+	t.Run("non json content type", func(t *testing.T) {
+		called := false
+		wake := func(mac net.HardwareAddr, addr string) error {
+			called = true
+			return nil
+		}
+		rec := postActionAPI(base("alpha", macStr), wake, "/api/wake", `{"name":"alpha"}`, "text/plain")
+		require.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+		resp := decodeAction(t, rec)
+		assert.False(t, resp.OK)
+		assert.Contains(t, resp.Error, "application/json")
+		assert.False(t, called)
+	})
+
+	t.Run("body too large", func(t *testing.T) {
+		called := false
+		wake := func(mac net.HardwareAddr, addr string) error {
+			called = true
+			return nil
+		}
+		rec := postActionAPI(base("alpha", macStr), wake, "/api/wake", strings.Repeat("x", maxAPIBody+1), jsonType)
+		require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+		resp := decodeAction(t, rec)
+		assert.False(t, resp.OK)
+		assert.False(t, called)
+	})
+
+	t.Run("non-ascii name", func(t *testing.T) {
+		const machineName = "客厅电脑"
+		wake := func(mac net.HardwareAddr, addr string) error { return nil }
+		body := `{"name":"` + machineName + `"}`
+		rec := postActionAPI(base(machineName, macStr), wake, "/api/wake", body, jsonType)
+		require.Equal(t, http.StatusOK, rec.Code)
+		resp := decodeAction(t, rec)
+		assert.True(t, resp.OK)
+		assert.Contains(t, resp.Message, machineName)
+	})
+}
+
+func TestHandleAPISleepReversesMAC(t *testing.T) {
+	const macStr = "01:02:03:04:05:06"
+	cfg := &config.Config{
+		Broadcast: config.Broadcast{Address: "255.255.255.255", Port: 9},
+		Machines:  []config.Machine{{Name: "alpha", Mac: macStr}},
+	}
+	var gotMac net.HardwareAddr
+	wake := func(mac net.HardwareAddr, addr string) error {
+		gotMac = mac
+		return nil
+	}
+	rec := postActionAPI(cfg, wake, "/api/sleep", `{"name":"alpha"}`, "application/json")
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	resp := decodeAction(t, rec)
+	assert.True(t, resp.OK)
+	assert.Contains(t, resp.Message, "Sleep signal sent to alpha")
+
+	want, err := reverseMac(mustParseMAC(t, macStr))
+	require.NoError(t, err)
+	assert.Equal(t, want, gotMac)
 }
 
 func TestHandleWakeMachineNotFound(t *testing.T) {

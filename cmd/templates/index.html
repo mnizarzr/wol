@@ -41,6 +41,7 @@
             --off: #5b5873;
             --dusk: #f58fa9;
             --dusk-ink: #1f0a12;
+            --bad: #ff8b7a;
 
             --glow: radial-gradient(900px 460px at 50% -12%, rgba(155, 140, 255, 0.13), transparent 65%);
             --shadow: 0 24px 60px -24px rgba(0, 0, 0, 0.7);
@@ -62,6 +63,7 @@
             --off: #9a97b0;
             --dusk: #c42f5a;
             --dusk-ink: #ffffff;
+            --bad: #c4322a;
 
             --glow: radial-gradient(900px 460px at 50% -12%, rgba(91, 72, 224, 0.1), transparent 65%);
             --shadow: 0 24px 50px -28px rgba(26, 24, 48, 0.28);
@@ -223,7 +225,7 @@
         .flash {
             --tone: var(--live);
             display: flex;
-            align-items: center;
+            align-items: flex-start;
             gap: 0.75rem;
             padding: 0.8rem 1rem;
             border: 1px solid color-mix(in srgb, var(--tone) 45%, var(--rule));
@@ -237,11 +239,25 @@
             --tone: var(--dusk);
         }
 
+        .flash--error {
+            --tone: var(--bad);
+        }
+
+        #action-result[hidden] {
+            display: none !important;
+        }
+
+        .flash p {
+            min-width: 0;
+            overflow-wrap: break-word;
+        }
+
         .flash::before {
             content: "";
             flex: none;
             width: 0.5rem;
             height: 0.5rem;
+            margin-top: 0.5rem;
             border-radius: 50%;
             background: var(--tone);
         }
@@ -536,6 +552,19 @@
             filter: brightness(1.08);
         }
 
+        .btn:disabled {
+            cursor: progress;
+            opacity: 0.72;
+        }
+
+        .tile .btn:disabled,
+        .tile .btn:disabled:hover,
+        .tile .btn:disabled:active {
+            filter: none;
+            transform: none;
+            cursor: progress;
+        }
+
         /* One machine: the page is that machine. */
         .tile--solo {
             gap: 2rem;
@@ -778,6 +807,9 @@
             <p>{{.FlashMessage}}</p>
         </div>
         {{end}}
+        <div id="action-result" hidden>
+            <p></p>
+        </div>
 
         <main class="main{{if $solo}} main--solo{{end}}">
             {{if .Machines}}
@@ -938,9 +970,78 @@
                 }
             };
 
+            /* JSON API. The forms stay in the markup so a browser without
+               fetch still posts to /wake and /sleep. */
+            var endpoints = { wake: "/api/wake", sleep: "/api/sleep" };
+            var result = document.getElementById("action-result");
+            var resultText = result ? result.querySelector("p") : null;
+
+            function showResult(kind, text) {
+                if (!result || !resultText) return;
+                var cls = "flash";
+                if (kind === "sleep") cls += " flash--sleep";
+                if (kind === "error") cls += " flash--error";
+                result.className = cls;
+                result.setAttribute("role", kind === "error" ? "alert" : "status");
+                resultText.textContent = text;
+                result.hidden = false;
+                result.style.animation = "none";
+                void result.offsetWidth;
+                result.style.animation = "";
+            }
+
+            function sendAction(form) {
+                var kind = form.dataset.action;
+                var name = form.elements.name.value;
+                var tile = form.closest(".tile");
+                var active = form.querySelector(".btn");
+                var url = endpoints[kind];
+                if (!window.fetch || !tile || !active || !url) {
+                    form.submit();
+                    return;
+                }
+
+                var buttons = tile.querySelectorAll(".btn");
+                var previous = active.textContent;
+                buttons.forEach(function (btn) { btn.disabled = true; });
+                active.textContent = kind === "sleep" ? "Sleeping…" : "Waking…";
+                tile.setAttribute("aria-busy", "true");
+
+                function finish() {
+                    buttons.forEach(function (btn) { btn.disabled = false; });
+                    active.textContent = previous;
+                    tile.removeAttribute("aria-busy");
+                }
+
+                fetch(url, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Accept": "application/json"
+                    },
+                    body: JSON.stringify({ name: name })
+                }).then(function (res) {
+                    return res.json().then(function (data) {
+                        return { ok: res.ok, data: data };
+                    }, function () {
+                        return { ok: res.ok, data: null };
+                    });
+                }).then(function (out) {
+                    var data = out.data || {};
+                    if (out.ok && data.ok) {
+                        showResult(kind, data.message || "Signal sent.");
+                        return;
+                    }
+                    showResult("error", data.error || "The request failed.");
+                }).catch(function () {
+                    showResult("error", "Could not reach the server. Try again.");
+                }).then(finish, finish);
+            }
+
             document.querySelectorAll("form[data-action]").forEach(function (form) {
                 form.addEventListener("submit", function (event) {
                     event.preventDefault();
+                    if (dialog.open) return;
                     var kind = form.dataset.action;
                     var name = form.elements.name.value;
                     pending = form;
@@ -955,8 +1056,9 @@
             dialog.addEventListener("close", function () {
                 var form = pending;
                 pending = null;
-                if (dialog.returnValue === "ok" && form) form.submit();
+                var confirmed = dialog.returnValue === "ok" && form;
                 dialog.returnValue = "";
+                if (confirmed) sendAction(form);
             });
         })();
     </script>

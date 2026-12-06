@@ -78,6 +78,8 @@ func TestHandleIndexRendersMachines(t *testing.T) {
 	assert.Contains(t, body, "/api/wake")
 	assert.Contains(t, body, "/api/sleep")
 	assert.Contains(t, body, `id="action-result"`)
+	assert.Contains(t, body, `id="action-result-close"`)
+	assert.Contains(t, body, "FLASH_DURATION_MS = 30000")
 }
 
 func TestHandleWakeSuccess(t *testing.T) {

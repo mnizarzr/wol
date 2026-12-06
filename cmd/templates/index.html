@@ -233,6 +233,12 @@
             background: color-mix(in srgb, var(--tone) 10%, var(--panel));
             font-weight: 500;
             animation: rise 360ms var(--ease) both;
+            transition: opacity 200ms var(--ease), transform 200ms var(--ease);
+        }
+
+        .flash--leaving {
+            opacity: 0;
+            transform: translateY(-4px);
         }
 
         .flash--sleep {
@@ -248,8 +254,39 @@
         }
 
         .flash p {
+            flex: 1;
             min-width: 0;
             overflow-wrap: break-word;
+        }
+
+        .flash__close {
+            flex: none;
+            width: 1.75rem;
+            height: 1.75rem;
+            margin: -0.15rem -0.25rem -0.15rem 0;
+            padding: 0;
+            display: grid;
+            place-items: center;
+            border: 0;
+            border-radius: 6px;
+            background: transparent;
+            color: var(--muted);
+            cursor: pointer;
+            transition: color 150ms, background 150ms;
+        }
+
+        .flash__close:hover {
+            color: var(--ink);
+            background: color-mix(in srgb, var(--ink) 8%, transparent);
+        }
+
+        .flash__close svg {
+            width: 0.95rem;
+            height: 0.95rem;
+            fill: none;
+            stroke: currentColor;
+            stroke-width: 2;
+            stroke-linecap: round;
         }
 
         .flash::before {
@@ -804,6 +841,11 @@
 
         <div id="action-result" class="flash{{if eq .FlashKind "sleep"}} flash--sleep{{end}}" role="status"{{if not .FlashMessage}} hidden{{end}}>
             <p>{{.FlashMessage}}</p>
+            <button type="button" class="flash__close" id="action-result-close" aria-label="Dismiss notification">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M18 6 6 18M6 6l12 12"></path>
+                </svg>
+            </button>
         </div>
 
         <main class="main{{if $solo}} main--solo{{end}}">
@@ -970,9 +1012,46 @@
             var endpoints = { wake: "/api/wake", sleep: "/api/sleep" };
             var result = document.getElementById("action-result");
             var resultText = result ? result.querySelector("p") : null;
+            var resultClose = document.getElementById("action-result-close");
+            var FLASH_DURATION_MS = 30000;
+            var FLASH_FADE_MS = 220;
+            var hideTimer = null;
+            var fadeTimer = null;
+
+            function clearFlashTimers() {
+                if (hideTimer) {
+                    clearTimeout(hideTimer);
+                    hideTimer = null;
+                }
+                if (fadeTimer) {
+                    clearTimeout(fadeTimer);
+                    fadeTimer = null;
+                }
+            }
+
+            function hideResult() {
+                if (!result || result.hidden) return;
+                clearFlashTimers();
+                result.classList.add("flash--leaving");
+                fadeTimer = setTimeout(function () {
+                    fadeTimer = null;
+                    result.hidden = true;
+                    result.classList.remove("flash--leaving");
+                    if (resultText) resultText.textContent = "";
+                }, FLASH_FADE_MS);
+            }
+
+            function scheduleHide() {
+                clearFlashTimers();
+                hideTimer = setTimeout(function () {
+                    hideTimer = null;
+                    hideResult();
+                }, FLASH_DURATION_MS);
+            }
 
             function showResult(kind, text) {
                 if (!result || !resultText) return;
+                clearFlashTimers();
                 var cls = "flash";
                 if (kind === "sleep") cls += " flash--sleep";
                 if (kind === "error") cls += " flash--error";
@@ -983,6 +1062,14 @@
                 result.style.animation = "none";
                 void result.offsetWidth;
                 result.style.animation = "";
+                scheduleHide();
+            }
+
+            if (resultClose) {
+                resultClose.addEventListener("click", hideResult);
+            }
+            if (result && !result.hidden) {
+                scheduleHide();
             }
 
             function sendAction(form) {

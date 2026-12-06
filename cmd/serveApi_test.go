@@ -13,41 +13,75 @@ import (
 )
 
 func TestHandleApiWake(t *testing.T) {
-	prev := cfg
-	t.Cleanup(func() { cfg = prev })
-	cfg = &config.Config{
+	c := &config.Config{
 		Broadcast: config.Broadcast{Address: "255.255.255.255", Port: 9},
 	}
 
 	t.Run("invalid mac", func(t *testing.T) {
+		called := false
+		wake := func(net.HardwareAddr, string) error {
+			called = true
+			return nil
+		}
 		req := httptest.NewRequest(http.MethodPost, "/wake", strings.NewReader(`{"mac_address":"not-a-mac"}`))
 		rec := httptest.NewRecorder()
-		handleApiWake(rec, req)
+		apiRoutes(c, wake).ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.False(t, called)
+	})
+
+	t.Run("8-byte mac rejected", func(t *testing.T) {
+		called := false
+		wake := func(net.HardwareAddr, string) error {
+			called = true
+			return nil
+		}
+		req := httptest.NewRequest(http.MethodPost, "/wake", strings.NewReader(`{"mac_address":"01:02:03:04:05:06:07:08"}`))
+		rec := httptest.NewRecorder()
+		apiRoutes(c, wake).ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.False(t, called)
 	})
 
 	t.Run("missing mac", func(t *testing.T) {
+		called := false
+		wake := func(net.HardwareAddr, string) error {
+			called = true
+			return nil
+		}
 		req := httptest.NewRequest(http.MethodPost, "/wake", strings.NewReader(`{}`))
 		rec := httptest.NewRecorder()
-		handleApiWake(rec, req)
+		apiRoutes(c, wake).ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.False(t, called)
 	})
 
 	t.Run("valid mac broadcasts", func(t *testing.T) {
-		// Broadcast to a loopback UDP target that DialUDP accepts; we only
-		// assert the handler returns success after building a valid packet.
-		cfg.Broadcast = config.Broadcast{Address: "127.0.0.1", Port: 9}
+		var gotMac net.HardwareAddr
+		var gotAddr string
+		wake := func(mac net.HardwareAddr, addr string) error {
+			gotMac, gotAddr = mac, addr
+			return nil
+		}
 		req := httptest.NewRequest(http.MethodPost, "/wake", strings.NewReader(`{"mac_address":"01:02:03:04:05:06"}`))
 		rec := httptest.NewRecorder()
-		handleApiWake(rec, req)
+		apiRoutes(c, wake).ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusNoContent, rec.Code)
+		assert.Equal(t, mustParseMAC(t, "01:02:03:04:05:06"), gotMac)
+		assert.Equal(t, "255.255.255.255:9", gotAddr)
 	})
 
 	t.Run("body too large", func(t *testing.T) {
+		called := false
+		wake := func(net.HardwareAddr, string) error {
+			called = true
+			return nil
+		}
 		req := httptest.NewRequest(http.MethodPost, "/wake", strings.NewReader(strings.Repeat("x", maxAPIBody+1)))
 		rec := httptest.NewRecorder()
-		handleApiWake(rec, req)
+		apiRoutes(c, wake).ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+		assert.False(t, called)
 	})
 }
 
@@ -69,8 +103,7 @@ func TestHandleSleepReversesMAC(t *testing.T) {
 	newServer(cfg, nil, wake).routes().ServeHTTP(rec, req)
 
 	require.Equal(t, http.StatusSeeOther, rec.Code)
-	want, err := reverseMac(mustParseMAC(t, macStr))
-	require.NoError(t, err)
+	want := reverseMac(mustParseMAC(t, macStr))
 	assert.Equal(t, want, gotMac)
 }
 

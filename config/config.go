@@ -13,6 +13,7 @@ import (
 	"github.com/knadh/koanf/providers/rawbytes"
 	"github.com/knadh/koanf/providers/structs"
 	"github.com/knadh/koanf/v2"
+	"github.com/mnizarzr/wol/magicpacket"
 )
 
 const (
@@ -38,13 +39,9 @@ type Machine struct {
 	Broadcast *Broadcast `koanf:"broadcast"`
 }
 
-// HardwareAddr parses and returns the machine's MAC address.
+// HardwareAddr parses and returns the machine's 6-byte Ethernet MAC address.
 func (m Machine) HardwareAddr() (net.HardwareAddr, error) {
-	mac, err := net.ParseMAC(m.Mac)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse MAC address: %w", err)
-	}
-	return mac, nil
+	return magicpacket.ParseMAC(m.Mac)
 }
 
 // Broadcast is the destination a magic packet is sent to. It is reused for the
@@ -169,16 +166,14 @@ func (c *Config) Load(path string) error {
 
 	if path == "" {
 		explicit = false
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return fmt.Errorf("failed to get home directory: %w", err)
+		// Order here matters as later values will override earlier ones. If the
+		// home directory is unavailable (e.g. HOME unset in a container), skip
+		// ~/.wol/config.yaml and keep the remaining search locations and WOL_CONFIG.
+		paths = []string{filepath.Join("/etc", "wol", configFilename)}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			paths = append(paths, filepath.Join(home, ".wol", configFilename))
 		}
-		// Order here matters as later values will override earlier ones
-		paths = []string{
-			filepath.Join("/etc", "wol", configFilename),
-			filepath.Join(home, ".wol", configFilename),
-			filepath.Join(".", configFilename),
-		}
+		paths = append(paths, filepath.Join(".", configFilename))
 	}
 
 	sources, err := c.load(paths, explicit)
@@ -253,5 +248,39 @@ func (c *Config) load(paths []string, explicit bool) ([]string, error) {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
 
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+
 	return sources, nil
+}
+
+// Validate checks loaded configuration invariants that cannot be caught by YAML parsing alone.
+func (c *Config) Validate() error {
+	if strings.TrimSpace(c.Broadcast.Address) == "" {
+		return fmt.Errorf("broadcast.address must not be empty")
+	}
+	if c.Broadcast.Port < 1 || c.Broadcast.Port > 65535 {
+		return fmt.Errorf("broadcast.port must be between 1 and 65535, got %d", c.Broadcast.Port)
+	}
+
+	seen := make(map[string]struct{}, len(c.Machines))
+	for i, m := range c.Machines {
+		if strings.TrimSpace(m.Name) == "" {
+			return fmt.Errorf("machines[%d].name must not be empty", i)
+		}
+		key := strings.ToLower(m.Name)
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate machine name %q", m.Name)
+		}
+		seen[key] = struct{}{}
+
+		if m.Port < 0 || m.Port > 65535 {
+			return fmt.Errorf("machine %q port must be between 0 and 65535, got %d", m.Name, m.Port)
+		}
+		if m.Broadcast != nil && (m.Broadcast.Port < 0 || m.Broadcast.Port > 65535) {
+			return fmt.Errorf("machine %q broadcast.port must be between 0 and 65535, got %d", m.Name, m.Broadcast.Port)
+		}
+	}
+	return nil
 }

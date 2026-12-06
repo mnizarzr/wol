@@ -41,6 +41,7 @@
             --off: #5b5873;
             --dusk: #f58fa9;
             --dusk-ink: #1f0a12;
+            --bad: #ff8b7a;
 
             --glow: radial-gradient(900px 460px at 50% -12%, rgba(155, 140, 255, 0.13), transparent 65%);
             --shadow: 0 24px 60px -24px rgba(0, 0, 0, 0.7);
@@ -62,6 +63,7 @@
             --off: #9a97b0;
             --dusk: #c42f5a;
             --dusk-ink: #ffffff;
+            --bad: #c4322a;
 
             --glow: radial-gradient(900px 460px at 50% -12%, rgba(91, 72, 224, 0.1), transparent 65%);
             --shadow: 0 24px 50px -28px rgba(26, 24, 48, 0.28);
@@ -223,7 +225,7 @@
         .flash {
             --tone: var(--live);
             display: flex;
-            align-items: center;
+            align-items: flex-start;
             gap: 0.75rem;
             padding: 0.8rem 1rem;
             border: 1px solid color-mix(in srgb, var(--tone) 45%, var(--rule));
@@ -231,10 +233,60 @@
             background: color-mix(in srgb, var(--tone) 10%, var(--panel));
             font-weight: 500;
             animation: rise 360ms var(--ease) both;
+            transition: opacity 200ms var(--ease), transform 200ms var(--ease);
+        }
+
+        .flash--leaving {
+            opacity: 0;
+            transform: translateY(-4px);
         }
 
         .flash--sleep {
             --tone: var(--dusk);
+        }
+
+        .flash--error {
+            --tone: var(--bad);
+        }
+
+        #action-result[hidden] {
+            display: none !important;
+        }
+
+        .flash p {
+            flex: 1;
+            min-width: 0;
+            overflow-wrap: break-word;
+        }
+
+        .flash__close {
+            flex: none;
+            width: 1.75rem;
+            height: 1.75rem;
+            margin: -0.15rem -0.25rem -0.15rem 0;
+            padding: 0;
+            display: grid;
+            place-items: center;
+            border: 0;
+            border-radius: 6px;
+            background: transparent;
+            color: var(--muted);
+            cursor: pointer;
+            transition: color 150ms, background 150ms;
+        }
+
+        .flash__close:hover {
+            color: var(--ink);
+            background: color-mix(in srgb, var(--ink) 8%, transparent);
+        }
+
+        .flash__close svg {
+            width: 0.95rem;
+            height: 0.95rem;
+            fill: none;
+            stroke: currentColor;
+            stroke-width: 2;
+            stroke-linecap: round;
         }
 
         .flash::before {
@@ -242,6 +294,7 @@
             flex: none;
             width: 0.5rem;
             height: 0.5rem;
+            margin-top: 0.5rem;
             border-radius: 50%;
             background: var(--tone);
         }
@@ -536,6 +589,19 @@
             filter: brightness(1.08);
         }
 
+        .btn:disabled {
+            cursor: progress;
+            opacity: 0.72;
+        }
+
+        .tile .btn:disabled,
+        .tile .btn:disabled:hover,
+        .tile .btn:disabled:active {
+            filter: none;
+            transform: none;
+            cursor: progress;
+        }
+
         /* One machine: the page is that machine. */
         .tile--solo {
             gap: 2rem;
@@ -773,11 +839,14 @@
             </div>
         </header>
 
-        {{if .FlashMessage}}
-        <div class="flash{{if eq .FlashKind "sleep"}} flash--sleep{{end}}" role="status">
+        <div id="action-result" class="flash{{if eq .FlashKind "sleep"}} flash--sleep{{end}}" role="status"{{if not .FlashMessage}} hidden{{end}}>
             <p>{{.FlashMessage}}</p>
+            <button type="button" class="flash__close" id="action-result-close" aria-label="Dismiss notification">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M18 6 6 18M6 6l12 12"></path>
+                </svg>
+            </button>
         </div>
-        {{end}}
 
         <main class="main{{if $solo}} main--solo{{end}}">
             {{if .Machines}}
@@ -902,7 +971,7 @@
 
                 tiles.forEach(function (tile) {
                     var name = tile.dataset.name;
-                    if (!(name in statuses)) return;
+                    if (!Object.prototype.hasOwnProperty.call(statuses, name)) return;
                     var status = statuses[name];
                     tile.dataset.status = status;
                     var label = tile.querySelector("[data-state-label]");
@@ -938,9 +1007,123 @@
                 }
             };
 
+            /* JSON API. The forms stay in the markup so a browser without
+               fetch still posts to /wake and /sleep. */
+            var endpoints = { wake: "/api/wake", sleep: "/api/sleep" };
+            var result = document.getElementById("action-result");
+            var resultText = result ? result.querySelector("p") : null;
+            var resultClose = document.getElementById("action-result-close");
+            var FLASH_DURATION_MS = 30000;
+            var FLASH_FADE_MS = 220;
+            var hideTimer = null;
+            var fadeTimer = null;
+
+            function clearFlashTimers() {
+                if (hideTimer) {
+                    clearTimeout(hideTimer);
+                    hideTimer = null;
+                }
+                if (fadeTimer) {
+                    clearTimeout(fadeTimer);
+                    fadeTimer = null;
+                }
+            }
+
+            function hideResult() {
+                if (!result || result.hidden) return;
+                clearFlashTimers();
+                result.classList.add("flash--leaving");
+                fadeTimer = setTimeout(function () {
+                    fadeTimer = null;
+                    result.hidden = true;
+                    result.classList.remove("flash--leaving");
+                    if (resultText) resultText.textContent = "";
+                }, FLASH_FADE_MS);
+            }
+
+            function scheduleHide() {
+                clearFlashTimers();
+                hideTimer = setTimeout(function () {
+                    hideTimer = null;
+                    hideResult();
+                }, FLASH_DURATION_MS);
+            }
+
+            function showResult(kind, text) {
+                if (!result || !resultText) return;
+                clearFlashTimers();
+                var cls = "flash";
+                if (kind === "sleep") cls += " flash--sleep";
+                if (kind === "error") cls += " flash--error";
+                result.className = cls;
+                result.setAttribute("role", kind === "error" ? "alert" : "status");
+                resultText.textContent = text;
+                result.hidden = false;
+                result.style.animation = "none";
+                void result.offsetWidth;
+                result.style.animation = "";
+                scheduleHide();
+            }
+
+            if (resultClose) {
+                resultClose.addEventListener("click", hideResult);
+            }
+            if (result && !result.hidden) {
+                scheduleHide();
+            }
+
+            function sendAction(form) {
+                var kind = form.dataset.action;
+                var name = form.elements.name.value;
+                var tile = form.closest(".tile");
+                var active = form.querySelector(".btn");
+                var url = endpoints[kind];
+                if (!window.fetch || !tile || !active || !url) {
+                    form.submit();
+                    return;
+                }
+
+                var buttons = tile.querySelectorAll(".btn");
+                var previous = active.textContent;
+                buttons.forEach(function (btn) { btn.disabled = true; });
+                active.textContent = kind === "sleep" ? "Sleeping…" : "Waking…";
+                tile.setAttribute("aria-busy", "true");
+
+                function finish() {
+                    buttons.forEach(function (btn) { btn.disabled = false; });
+                    active.textContent = previous;
+                    tile.removeAttribute("aria-busy");
+                }
+
+                fetch(url, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Accept": "application/json"
+                    },
+                    body: JSON.stringify({ name: name })
+                }).then(function (res) {
+                    return res.json().then(function (data) {
+                        return { ok: res.ok, data: data };
+                    }, function () {
+                        return { ok: res.ok, data: null };
+                    });
+                }).then(function (out) {
+                    var data = out.data || {};
+                    if (out.ok && data.ok) {
+                        showResult(kind, data.message || "Signal sent.");
+                        return;
+                    }
+                    showResult("error", data.error || "The request failed.");
+                }).catch(function () {
+                    showResult("error", "Could not reach the server. Try again.");
+                }).then(finish, finish);
+            }
+
             document.querySelectorAll("form[data-action]").forEach(function (form) {
                 form.addEventListener("submit", function (event) {
                     event.preventDefault();
+                    if (dialog.open) return;
                     var kind = form.dataset.action;
                     var name = form.elements.name.value;
                     pending = form;
@@ -955,8 +1138,9 @@
             dialog.addEventListener("close", function () {
                 var form = pending;
                 pending = null;
-                if (dialog.returnValue === "ok" && form) form.submit();
+                var confirmed = dialog.returnValue === "ok" && form;
                 dialog.returnValue = "";
+                if (confirmed) sendAction(form);
             });
         })();
     </script>

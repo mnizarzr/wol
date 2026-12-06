@@ -244,6 +244,26 @@ command. It provides:
 - Version information
 - Links to documentation and support
 
+Wake and Sleep send JSON and update the page in place:
+
+- `POST /api/wake`
+- `POST /api/sleep`
+
+The body is `{"name": "desktop"}`, the machine name from the config. Success is
+HTTP 200:
+
+```json
+{"ok": true, "message": "Wake-up signal sent to desktop. The machine should wake up shortly."}
+```
+
+An unknown machine, a missing name, or a body that is not JSON returns HTTP 400
+with `{"ok": false, "error": "..."}`. A machine whose MAC address cannot be
+parsed, or a packet that cannot be sent, returns HTTP 500 with the same shape.
+The request uses `Content-Type: application/json` and is limited to 1 MiB.
+
+Form posts at `POST /wake` and `POST /sleep` remain available. They redirect
+back to `/` with a flash message, including when JavaScript is unavailable.
+
 `serve` has no built-in authentication. Put a reverse proxy with auth (for
 example Caddy basic auth) or Tailscale in front, and do not expose `:7777` on an
 untrusted network. See `examples/reverse-proxy.yml` for a Traefik + basic-auth

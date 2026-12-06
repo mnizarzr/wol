@@ -52,3 +52,28 @@ func TestMagicPacketWriteTo(t *testing.T) {
 	assert.Equal(t, int64(102), n)
 	assert.Equal(t, mp.Bytes(), buf.Bytes())
 }
+
+func TestParseMACRejectsNon6Byte(t *testing.T) {
+	mac, err := ParseMAC("01:02:03:04:05:06")
+	require.NoError(t, err)
+	assert.Len(t, mac, MACLength)
+
+	for _, raw := range []string{"not-a-mac", "01:02:03:04:05:06:07:08"} {
+		_, err := ParseMAC(raw)
+		require.Error(t, err)
+	}
+}
+
+func TestMagicPacketRejectsNon6Byte(t *testing.T) {
+	mac8, err := net.ParseMAC("01:02:03:04:05:06:07:08")
+	require.NoError(t, err)
+
+	mp := NewMagicPacket(mac8)
+	var buf bytes.Buffer
+	_, err = mp.WriteTo(&buf)
+	require.Error(t, err)
+	assert.Empty(t, buf.Bytes())
+
+	err = mp.Broadcast("127.0.0.1:9")
+	require.Error(t, err)
+}

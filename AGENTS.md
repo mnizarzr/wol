@@ -13,7 +13,6 @@
 - `cmd/`: Cobra commands, web/API handlers, scheduling, and their tests.
 - `config/`: configuration types, loading, precedence, and validation.
 - `magicpacket/`: packet construction and UDP broadcast.
-- `mac/`: MAC-address utilities.
 - `templates/`: web UI template; `assets/images/`: documentation image.
 - `docker/`, `.github/workflows/`: container and CI/release configuration.
 

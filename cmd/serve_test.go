@@ -2,14 +2,18 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mnizarzr/wol/config"
 	"github.com/stretchr/testify/assert"
@@ -22,9 +26,13 @@ func strptr(s string) *string { return &s }
 type fakePinger struct {
 	reachable map[string]bool
 	errors    map[string]error
+	calls     *atomic.Int32
 }
 
-func (f fakePinger) Reachable(host string, port int) (bool, error) {
+func (f fakePinger) Reachable(ctx context.Context, host string, port int) (bool, error) {
+	if f.calls != nil {
+		f.calls.Add(1)
+	}
 	key := host
 	if port > 0 {
 		key = net.JoinHostPort(host, strconv.Itoa(port))
@@ -322,9 +330,122 @@ func TestHandleAPISleepReversesMAC(t *testing.T) {
 	assert.True(t, resp.OK)
 	assert.Contains(t, resp.Message, "Sleep signal sent to alpha")
 
-	want, err := reverseMac(mustParseMAC(t, macStr))
-	require.NoError(t, err)
+	want := reverseMac(mustParseMAC(t, macStr))
 	assert.Equal(t, want, gotMac)
+}
+
+func TestHandleAPIWakeUsesCanonicalName(t *testing.T) {
+	cfg := &config.Config{
+		Broadcast: config.Broadcast{Address: "255.255.255.255", Port: 9},
+		Machines:  []config.Machine{{Name: "AlphaBox", Mac: "01:02:03:04:05:06"}},
+	}
+	wake := func(mac net.HardwareAddr, addr string) error { return nil }
+	rec := postActionAPI(cfg, wake, "/api/wake", `{"name":"alphabox"}`, "application/json")
+	require.Equal(t, http.StatusOK, rec.Code)
+	resp := decodeAction(t, rec)
+	assert.Contains(t, resp.Message, "AlphaBox")
+}
+
+func TestRoutesRejectCrossOriginPosts(t *testing.T) {
+	cfg := &config.Config{
+		Broadcast: config.Broadcast{Address: "255.255.255.255", Port: 9},
+		Machines:  []config.Machine{{Name: "alpha", Mac: "01:02:03:04:05:06"}},
+	}
+	called := false
+	wake := func(mac net.HardwareAddr, addr string) error {
+		called = true
+		return nil
+	}
+	handler := newServer(cfg, nil, wake).routes()
+
+	for _, tc := range []struct {
+		name      string
+		path      string
+		body      string
+		ctype     string
+		secFetch  string
+		origin    string
+		wantCode  int
+		wantWoken bool
+	}{
+		{
+			name:     "cross-site form post blocked",
+			path:     "/wake",
+			body:     "name=alpha",
+			ctype:    "application/x-www-form-urlencoded",
+			secFetch: "cross-site",
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:     "cross-origin header blocked",
+			path:     "/api/sleep",
+			body:     `{"name":"alpha"}`,
+			ctype:    "application/json",
+			origin:   "https://evil.example",
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name:      "same-origin allowed",
+			path:      "/api/wake",
+			body:      `{"name":"alpha"}`,
+			ctype:     "application/json",
+			secFetch:  "same-origin",
+			wantCode:  http.StatusOK,
+			wantWoken: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called = false
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Host = "wol.local:7777"
+			req.Header.Set("Content-Type", tc.ctype)
+			if tc.secFetch != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetch)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, tc.wantCode, rec.Code)
+			assert.Equal(t, tc.wantWoken, called)
+		})
+	}
+}
+
+func TestFlashCookieRoundTrip(t *testing.T) {
+	cfg := &config.Config{
+		Broadcast: config.Broadcast{Address: "255.255.255.255", Port: 9},
+		Machines:  []config.Machine{{Name: "alpha", Mac: "01:02:03:04:05:06"}},
+	}
+	wake := func(mac net.HardwareAddr, addr string) error { return nil }
+	handler := newServer(cfg, nil, wake).routes()
+
+	postReq := httptest.NewRequest(http.MethodPost, "/sleep", strings.NewReader("name=alpha"))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, postReq)
+	require.Equal(t, http.StatusSeeOther, postRec.Code)
+
+	getReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	for _, c := range postRec.Result().Cookies() {
+		getReq.AddCookie(c)
+	}
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	require.Equal(t, http.StatusOK, getRec.Code)
+
+	body := getRec.Body.String()
+	assert.Contains(t, body, "Sleep signal sent to alpha")
+	assert.Contains(t, body, `class="flash flash--sleep"`)
+
+	var cleared int
+	for _, c := range getRec.Result().Cookies() {
+		if (c.Name == "flash" || c.Name == "flash_kind") && c.Value == "" {
+			cleared++
+		}
+	}
+	assert.Equal(t, 2, cleared)
 }
 
 func TestHandleWakeMachineNotFound(t *testing.T) {
@@ -363,7 +484,7 @@ func TestWriteMachinesStatusFrame(t *testing.T) {
 		"10.0.0.2":      false,
 	}}
 	var buf bytes.Buffer
-	require.NoError(t, newServer(cfg, pinger, nil).writeMachinesStatus(&buf))
+	require.NoError(t, newServer(cfg, pinger, nil).writeMachinesStatus(context.Background(), &buf))
 
 	out := buf.String()
 	require.True(t, strings.HasPrefix(out, "data: "), "frame must start with an SSE data field")
@@ -391,12 +512,83 @@ func TestWriteMachinesStatusIncludesPingErrors(t *testing.T) {
 		"10.0.0.3": assert.AnError,
 	}}
 	var buf bytes.Buffer
-	require.NoError(t, newServer(cfg, pinger, nil).writeMachinesStatus(&buf))
+	require.NoError(t, newServer(cfg, pinger, nil).writeMachinesStatus(context.Background(), &buf))
 
 	payload := strings.TrimSuffix(strings.TrimPrefix(buf.String(), "data: "), "\n\n")
 	var statuses map[string]string
 	require.NoError(t, json.Unmarshal([]byte(payload), &statuses))
 	assert.Equal(t, map[string]string{"flaky": "unknown"}, statuses)
+}
+
+func TestMachinesStatusCachesWithinTTL(t *testing.T) {
+	var calls atomic.Int32
+	cfg := &config.Config{
+		Machines: []config.Machine{{Name: "on", IP: strptr("10.0.0.1")}},
+	}
+	pinger := fakePinger{
+		reachable: map[string]bool{"10.0.0.1": true},
+		calls:     &calls,
+	}
+	srv := newServer(cfg, pinger, nil)
+
+	first := srv.machinesStatus(context.Background())
+	second := srv.machinesStatus(context.Background())
+	assert.Equal(t, map[string]string{"on": "online"}, first)
+	assert.Equal(t, first, second)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+type failingWriter struct {
+	header http.Header
+}
+
+func (f *failingWriter) Header() http.Header       { return f.header }
+func (f *failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+func (f *failingWriter) WriteHeader(int)           {}
+
+func TestHandleStatusStopsOnCancelAndWriteError(t *testing.T) {
+	cfg := &config.Config{
+		Machines: []config.Machine{{Name: "unknown", IP: nil}},
+	}
+	srv := newServer(cfg, fakePinger{}, nil)
+
+	t.Run("stops on context cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodGet, "/status", nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+
+		done := make(chan struct{})
+		go func() {
+			srv.routes().ServeHTTP(rec, req)
+			close(done)
+		}()
+
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("handleStatus did not exit after context cancellation")
+		}
+		assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
+		assert.Contains(t, rec.Body.String(), `"unknown":"unknown"`)
+	})
+
+	t.Run("stops immediately on write error", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/status", nil)
+		fw := &failingWriter{header: make(http.Header)}
+
+		done := make(chan struct{})
+		go func() {
+			srv.routes().ServeHTTP(fw, req)
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("handleStatus did not exit after write failure")
+		}
+	})
 }
 
 func TestProbingPingerTCP(t *testing.T) {
@@ -405,12 +597,12 @@ func TestProbingPingerTCP(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	p := newProbingPinger(false)
-	reachable, err := p.Reachable("127.0.0.1", port)
+	reachable, err := p.Reachable(context.Background(), "127.0.0.1", port)
 	require.NoError(t, err)
 	assert.True(t, reachable)
 
 	require.NoError(t, ln.Close())
-	reachable, err = p.Reachable("127.0.0.1", port)
+	reachable, err = p.Reachable(context.Background(), "127.0.0.1", port)
 	require.NoError(t, err)
 	assert.False(t, reachable)
 }
@@ -418,7 +610,7 @@ func TestProbingPingerTCP(t *testing.T) {
 func TestProbingPingerInvalidPort(t *testing.T) {
 	p := newProbingPinger(false)
 	for _, port := range []int{-1, 65536} {
-		reachable, err := p.Reachable("127.0.0.1", port)
+		reachable, err := p.Reachable(context.Background(), "127.0.0.1", port)
 		require.Error(t, err)
 		assert.False(t, reachable)
 	}

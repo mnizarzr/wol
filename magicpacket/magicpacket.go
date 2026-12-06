@@ -7,11 +7,25 @@ import (
 )
 
 const (
+	// MACLength is the byte length of an Ethernet MAC address used in Wake-on-LAN.
+	MACLength = 6
 	// A magic packet is a 6-byte 0xFF sync stream followed by the MAC repeated 16 times.
 	packetSize     = 102
 	syncStreamSize = 6
 	macRepeatCount = 16
 )
+
+// ParseMAC parses s and verifies that it is a 6-byte Ethernet MAC address.
+func ParseMAC(s string) (net.HardwareAddr, error) {
+	mac, err := net.ParseMAC(s)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse MAC address: %w", err)
+	}
+	if len(mac) != MACLength {
+		return nil, fmt.Errorf("MAC address must be %d bytes, got %d", MACLength, len(mac))
+	}
+	return mac, nil
+}
 
 // MagicPacket represents a wake-on-LAN packet
 type MagicPacket struct {
@@ -39,6 +53,9 @@ func (p *MagicPacket) Bytes() []byte {
 // WriteTo writes the packet to w. It implements io.WriterTo so the send path can
 // be tested against an in-memory writer instead of the network.
 func (p *MagicPacket) WriteTo(w io.Writer) (int64, error) {
+	if len(p.MacAddress) != MACLength {
+		return 0, fmt.Errorf("MAC address must be %d bytes, got %d", MACLength, len(p.MacAddress))
+	}
 	n, err := w.Write(p.Bytes())
 	return int64(n), err
 }
@@ -48,6 +65,9 @@ func (p *MagicPacket) WriteTo(w io.Writer) (int64, error) {
 // A subnet-directed broadcast is routed out the interface owning that subnet,
 // which is what makes waking devices reliable on multi-homed hosts.
 func (p *MagicPacket) Broadcast(addr string) (err error) {
+	if len(p.MacAddress) != MACLength {
+		return fmt.Errorf("MAC address must be %d bytes, got %d", MACLength, len(p.MacAddress))
+	}
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return fmt.Errorf("invalid broadcast address %q: %w", addr, err)

@@ -23,6 +23,9 @@ var rootCmd = &cobra.Command{
 	Short: "Discover and wake up devices on the network",
 	Long:  "Discover devices on the network and wake them by sending magic Wake-On-LAN packets",
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		if cmd == versionCmd {
+			return nil
+		}
 		return cfg.Load(cfgFile)
 	},
 }

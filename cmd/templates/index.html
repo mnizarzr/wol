@@ -802,13 +802,8 @@
             </div>
         </header>
 
-        {{if .FlashMessage}}
-        <div class="flash{{if eq .FlashKind "sleep"}} flash--sleep{{end}}" role="status">
+        <div id="action-result" class="flash{{if eq .FlashKind "sleep"}} flash--sleep{{end}}" role="status"{{if not .FlashMessage}} hidden{{end}}>
             <p>{{.FlashMessage}}</p>
-        </div>
-        {{end}}
-        <div id="action-result" hidden>
-            <p></p>
         </div>
 
         <main class="main{{if $solo}} main--solo{{end}}">
@@ -934,7 +929,7 @@
 
                 tiles.forEach(function (tile) {
                     var name = tile.dataset.name;
-                    if (!(name in statuses)) return;
+                    if (!Object.prototype.hasOwnProperty.call(statuses, name)) return;
                     var status = statuses[name];
                     tile.dataset.status = status;
                     var label = tile.querySelector("[data-state-label]");

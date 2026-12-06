@@ -387,3 +387,108 @@ machines:
 	assert.Equal(t, 22, c.Machines[0].Port)
 	assert.Equal(t, 0, c.Machines[1].Port)
 }
+
+func TestMachineHardwareAddrRejects8ByteMAC(t *testing.T) {
+	_, err := Machine{Mac: "01:02:03:04:05:06:07:08"}.HardwareAddr()
+	require.Error(t, err)
+}
+
+func TestLoadWithoutHomeUsesEnvVar(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Setenv(configEnvVar, `
+server:
+  listen: ":8888"
+`)
+
+	c := NewConfig()
+	require.NoError(t, c.Load(""))
+	assert.Equal(t, ":8888", c.Server.Listen)
+	assert.Contains(t, c.Sources(), configEnvVar+" environment variable")
+}
+
+func TestLoadValidation(t *testing.T) {
+	t.Setenv(configEnvVar, "")
+
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "empty broadcast address",
+			yaml: `
+broadcast:
+  address: ""
+`,
+			wantErr: "broadcast.address",
+		},
+		{
+			name: "invalid broadcast port",
+			yaml: `
+broadcast:
+  port: 70000
+`,
+			wantErr: "broadcast.port",
+		},
+		{
+			name: "zero broadcast port",
+			yaml: `
+broadcast:
+  port: 0
+`,
+			wantErr: "broadcast.port",
+		},
+		{
+			name: "empty machine name",
+			yaml: `
+machines:
+  - name: "   "
+    mac: "01:02:03:04:05:06"
+`,
+			wantErr: "must not be empty",
+		},
+		{
+			name: "duplicate machine names case-insensitive",
+			yaml: `
+machines:
+  - name: desktop
+    mac: "01:02:03:04:05:06"
+  - name: DESKTOP
+    mac: "0a:0b:0c:0d:0e:0f"
+`,
+			wantErr: "duplicate machine name",
+		},
+		{
+			name: "invalid machine probe port",
+			yaml: `
+machines:
+  - name: desktop
+    mac: "01:02:03:04:05:06"
+    port: 70000
+`,
+			wantErr: "port must be between 0 and 65535",
+		},
+		{
+			name: "invalid machine broadcast port",
+			yaml: `
+machines:
+  - name: desktop
+    mac: "01:02:03:04:05:06"
+    broadcast:
+      port: -1
+`,
+			wantErr: "broadcast.port must be between 0 and 65535",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file := writeConfig(t, tt.yaml)
+			c := NewConfig()
+			_, err := c.load([]string{file}, true)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}

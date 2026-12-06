@@ -3,10 +3,12 @@ package cmd
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -95,6 +97,10 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("POST /wake", s.handleAction("wake"))
 	mux.HandleFunc("POST /sleep", s.handleAction("sleep"))
+	// JSON endpoints the page calls so a result can be shown without reloading.
+	// The form routes above stay for browsers that submit the forms directly.
+	mux.HandleFunc("POST /api/wake", s.handleAPIAction("wake"))
+	mux.HandleFunc("POST /api/sleep", s.handleAPIAction("sleep"))
 	mux.HandleFunc("GET /status", s.handleStatus)
 	return mux
 }
@@ -159,46 +165,139 @@ func consumeFlashMessage(w http.ResponseWriter, r *http.Request) (message, kind 
 	return cookie.Value, kind
 }
 
-// handleAction returns a handler for POST /wake or POST /sleep. sleep reverses
-// the MAC for Sleep-on-LAN; wake sends the configured MAC as-is.
+// statusError is a handler error that should be reported with a specific HTTP status.
+type statusError struct {
+	status int
+	err    error
+}
+
+func (e *statusError) Error() string { return e.err.Error() }
+
+func httpStatus(err error) int {
+	var se *statusError
+	if errors.As(err, &se) {
+		return se.status
+	}
+	return http.StatusInternalServerError
+}
+
+// sendAction resolves machineName, reverses the MAC for sleep, and sends the
+// magic packet. Callers map a non-nil error to httpStatus.
+func (s *server) sendAction(action, machineName string) (string, error) {
+	machine, err := s.cfg.MachineByName(machineName)
+	if err != nil {
+		return "", &statusError{status: http.StatusBadRequest, err: err}
+	}
+
+	mac, err := machine.HardwareAddr()
+	if err != nil {
+		return "", &statusError{status: http.StatusInternalServerError, err: err}
+	}
+
+	if action == "sleep" {
+		mac, err = reverseMac(mac)
+		if err != nil {
+			return "", &statusError{status: http.StatusInternalServerError, err: err}
+		}
+	}
+
+	addr := s.cfg.BroadcastFor(machine).Addr()
+	log.Printf("Sending magic packet to %s via %s", mac, addr)
+	if err := s.wake(mac, addr); err != nil {
+		log.Printf("Error sending magic packet: %v", err)
+		return "", &statusError{status: http.StatusInternalServerError, err: err}
+	}
+
+	msg := fmt.Sprintf("Wake-up signal sent to %s. The machine should wake up shortly.", machineName)
+	if action == "sleep" {
+		msg = fmt.Sprintf("Sleep signal sent to %s. The machine should sleep shortly.", machineName)
+	}
+	return msg, nil
+}
+
+// handleAction returns a handler for POST /wake or POST /sleep. The form posts
+// a machine name, then redirects back to the index with a flash message.
 func (s *server) handleAction(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		machineName := r.FormValue("name")
-		machine, err := s.cfg.MachineByName(machineName)
+		msg, err := s.sendAction(action, r.FormValue("name"))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, err.Error(), httpStatus(err))
 			return
-		}
-
-		mac, err := machine.HardwareAddr()
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		if action == "sleep" {
-			mac, err = reverseMac(mac)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-
-		addr := s.cfg.BroadcastFor(machine).Addr()
-		log.Printf("Sending magic packet to %s via %s", mac, addr)
-		if err := s.wake(mac, addr); err != nil {
-			log.Printf("Error sending magic packet: %v", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		msg := fmt.Sprintf("Wake-up signal sent to %s. The machine should wake up shortly.", machineName)
-		if action == "sleep" {
-			msg = fmt.Sprintf("Sleep signal sent to %s. The machine should sleep shortly.", machineName)
 		}
 		setFlashMessage(w, action, msg)
-
 		http.Redirect(w, r, "/", http.StatusSeeOther)
+	}
+}
+
+// actionRequest is the JSON body for POST /api/wake and POST /api/sleep.
+type actionRequest struct {
+	Name string `json:"name"`
+}
+
+// actionResponse is the JSON body returned by the action API.
+type actionResponse struct {
+	OK      bool   `json:"ok"`
+	Message string `json:"message,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+const jsonContentType = "application/json; charset=utf-8"
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		log.Printf("error encoding JSON response: %v", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", jsonContentType)
+	w.WriteHeader(status)
+	if _, err := w.Write(append(data, '\n')); err != nil {
+		log.Printf("error writing JSON response: %v", err)
+	}
+}
+
+// handleAPIAction serves POST /api/wake and POST /api/sleep. The page calls
+// these and renders the JSON result in place. sleep reverses the MAC, matching
+// the form route.
+func (s *server) handleAPIAction(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		defer func() { _ = r.Body.Close() }()
+
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			writeJSON(w, http.StatusUnsupportedMediaType, actionResponse{
+				Error: "Content-Type must be application/json",
+			})
+			return
+		}
+
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxAPIBody+1))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, actionResponse{Error: "Error reading request body"})
+			return
+		}
+		if len(body) > maxAPIBody {
+			writeJSON(w, http.StatusRequestEntityTooLarge, actionResponse{Error: "Request body too large"})
+			return
+		}
+
+		var req actionRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, actionResponse{Error: "Invalid JSON"})
+			return
+		}
+		if req.Name == "" {
+			writeJSON(w, http.StatusBadRequest, actionResponse{Error: "Machine name is required"})
+			return
+		}
+
+		msg, err := s.sendAction(action, req.Name)
+		if err != nil {
+			writeJSON(w, httpStatus(err), actionResponse{Error: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, actionResponse{OK: true, Message: msg})
 	}
 }
 

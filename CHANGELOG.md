@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0](https://github.com/mnizarzr/wol/compare/v0.2.0...v0.3.0) (2026-12-06)
+
+
+### Features
+
+* support optional TCP probe port with ICMP fallback ([5cd1439](https://github.com/mnizarzr/wol/commit/5cd1439eb2d2144ae672e919cd785cbde8a7a0fd))
+* **ui:** auto-dismiss flash banner after 30s with close button ([b821fc1](https://github.com/mnizarzr/wol/commit/b821fc13db90015b105e425f8775fd0ed4de2bb2))
+* **ui:** submit wake and sleep without reloading the page ([878d4bf](https://github.com/mnizarzr/wol/commit/878d4bf3f326b12ace9096105e31c9d58ea5d2d2))
+* **ui:** wake and sleep via JSON API without page reload ([d23ba7e](https://github.com/mnizarzr/wol/commit/d23ba7e5155091a9cdfdeebddc0bf896940b05cf))
+
+
+### Bug Fixes
+
+* address audit findings across web, CLI, config, and MAC validation ([9b77939](https://github.com/mnizarzr/wol/commit/9b779396270f8b100d4b148432a1cc7b8444b39a))
+
 ## [0.2.0](https://github.com/mnizarzr/wol/compare/v0.1.2...v0.2.0) (2026-11-07)
 
 
